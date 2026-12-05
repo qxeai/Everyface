@@ -6,7 +6,7 @@ import sys
 import cv2
 import numpy as np
 
-VERSION = "v4-optical-flow-tracking"
+VERSION = "v1"
 
 FACE = cv2.CascadeClassifier(
     cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
@@ -33,7 +33,7 @@ def _detect_one(gray, cascade, min_size):
 
 
 def detect(img, min_size=40):
-    """正面 → 侧面 → 翻转侧面，CLAIHE 增强，返回最大 bbox 与眼睛。"""
+    """正面 → 侧面 → 翻转侧面，CLAHE 增强，返回最大 bbox 与眼睛。"""
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     gray = _clahe(gray)
 
@@ -74,19 +74,23 @@ def track_bbox(prev_gray, cur_gray, bbox):
     roi = prev_gray[y:y + h, x:x + w]
     if roi.size == 0:
         return None
-    pts = cv2.goodFeaturesToTrack(roi, maxCorners=40, qualityLevel=0.01,
-                                  minDistance=5)
+    pts = cv2.goodFeaturesToTrack(
+        roi, maxCorners=40, qualityLevel=0.01, minDistance=5
+    )
     if pts is None or len(pts) < 4:
         return None
-    pts = pts + np.array([[x, y]], dtype=np.float32)
+    pts = pts + np.array([[x, y]], dtype=np.float32)  # (N,1,2)
     next_pts, status, _ = cv2.calcOpticalFlowPyrLK(
         prev_gray, cur_gray, pts, None,
         winSize=(21, 21), maxLevel=2,
     )
-    if next_pts is None:
+    if next_pts is None or status is None:
         return None
-    good_old = pts[status.flatten() == 1]
-    good_new = next_pts[status.flatten() == 1]
+    pts2 = pts.reshape(-1, 2)
+    nxt2 = next_pts.reshape(-1, 2)
+    mask = status.reshape(-1) == 1
+    good_old = pts2[mask]
+    good_new = nxt2[mask]
     if len(good_old) < 4:
         return None
     dx = float(np.median(good_new[:, 0] - good_old[:, 0]))
@@ -156,7 +160,7 @@ def main():
 
     src_img = cv2.imread(args.source)
     if src_img is None:
-        sys.exit(f"❌ 无法读取源图: {args.source}")
+        sys.exit(f"无法读取源图: {args.source}")
 
     print(f"[Everyface] 源图尺寸 = {src_img.shape[1]}x{src_img.shape[0]}", flush=True)
     src_bbox, src_eyes = detect(src_img)
@@ -165,9 +169,9 @@ def main():
         side = min(w, h)
         src_bbox = ((w - side) // 2, (h - side) // 2, side, side)
         src_eyes = []
-        print("⚠️ 源图未检测到人脸，回退到整图居中正方形", flush=True)
+        print("源图未检测到人脸，回退到整图居中正方形", flush=True)
     else:
-        print(f"✅ 源图人脸 bbox={src_bbox} 眼睛数={len(src_eyes)}", flush=True)
+        print(f"源图人脸 bbox={src_bbox} 眼睛数={len(src_eyes)}", flush=True)
 
     sx, sy, sw, sh = src_bbox
     src_face = src_img[sy:sy + sh, sx:sx + sw].copy()
@@ -175,7 +179,7 @@ def main():
 
     cap = cv2.VideoCapture(args.target)
     if not cap.isOpened():
-        sys.exit("❌ 无法打开目标视频")
+        sys.exit("无法打开目标视频")
     fps = cap.get(cv2.CAP_PROP_FPS) or 25
     W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -208,15 +212,13 @@ def main():
             detect_hits += 1
             used = "detect"
         elif last_bbox is not None and prev_gray is not None:
-            # 检测失败 → 光流跟踪上一帧 bbox
             pred = track_bbox(prev_gray, cur_gray, last_bbox)
             if pred is not None:
                 bbox = clip_bbox(pred, W, H)
                 eyes = []
                 track_hits += 1
                 used = "track"
-            elif last_bbox is not None:
-                # 光流也失败 → 直接用上一帧 bbox（最差兜底，保持连续）
+            else:
                 bbox = clip_bbox(last_bbox, W, H)
                 eyes = []
                 track_hits += 1
@@ -252,11 +254,11 @@ def main():
     writer.release()
     print(f"[Everyface] 完成: {args.output}", flush=True)
     print(
-        f"[Everyface] 统计: 检测命中={detect_hits} 跟踪补帧={track_hits} 完全未命中={missed} 总帧={idx}",
+        f"[Everyface] 统计: 检测={detect_hits} 跟踪={track_hits} 未命中={missed} 总帧={idx}",
         flush=True,
     )
     if detect_hits + track_hits == 0:
-        print("⚠️ 全片没有任何一帧成功换脸，请检查目标视频人脸是否清晰可见", flush=True)
+        print("全片没有任何一帧成功换脸", flush=True)
 
 
 if __name__ == "__main__":
