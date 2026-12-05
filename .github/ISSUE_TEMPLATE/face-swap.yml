@@ -1,0 +1,25 @@
+name: 换脸请求
+description: 上传一张源脸图片 + 一个目标视频
+title: "[换脸] "
+labels: ["face-swap"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **请按顺序拖拽上传：**
+        1. 源脸图片（JPG / PNG）
+        2. 目标视频（MP4）
+
+        系统取第一个图片附件作为源脸，第一个视频附件作为目标视频。
+        上传完成后点击 **Submit new issue**，Actions 会自动开始处理，
+        处理完成后会在下方评论结果下载链接。
+
+        > 传统 CV 对齐贴脸，不依赖 AI。正脸、光照接近时效果较好，侧脸和大表情会露馅。
+  - type: textarea
+    id: files
+    attributes:
+      label: 附件
+      description: 把源脸图片和目标视频拖到此处
+      placeholder: 把图片和视频拖进来即可
+    validations:
+      required: true
