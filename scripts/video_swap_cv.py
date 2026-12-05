@@ -15,7 +15,6 @@ EYE = cv2.CascadeClassifier(
 
 
 def detect(img):
-    """返回最大人脸的 bbox 与眼睛中心（原图坐标）。"""
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     faces = FACE.detectMultiScale(gray, 1.1, 5, minSize=(60, 60))
     if len(faces) == 0:
@@ -38,7 +37,6 @@ def iou(a, b):
 
 
 def color_transfer(src, tgt):
-    """把 src 的 LAB 均值/方差迁移到 tgt 分布上（Reinhard 2001）。"""
     s = cv2.cvtColor(src, cv2.COLOR_BGR2LAB).astype(np.float32)
     t = cv2.cvtColor(tgt, cv2.COLOR_BGR2LAB).astype(np.float32)
     for i in range(3):
@@ -49,7 +47,6 @@ def color_transfer(src, tgt):
 
 
 def build_mask(w, h):
-    """椭圆羽化 mask，消除方形拼贴痕迹。"""
     m = np.zeros((h, w), np.uint8)
     cv2.ellipse(m, (w // 2, h // 2),
                 (int(w * 0.45), int(h * 0.48)), 0, 0, 360, 255, -1)
@@ -58,7 +55,6 @@ def build_mask(w, h):
 
 
 def warp_source(src_face, src_eyes_rel, tgt_bbox, tgt_eyes_abs):
-    """用两眼做相似变换，把源脸对齐到目标 bbox 尺寸与角度。"""
     x, y, w, h = tgt_bbox
     if len(src_eyes_rel) >= 2 and len(tgt_eyes_abs) >= 2:
         s1, s2 = src_eyes_rel[0], src_eyes_rel[1]
@@ -96,10 +92,19 @@ def main():
 
     src_img = cv2.imread(args.source)
     if src_img is None:
-        sys.exit("无法读取源图，可能是损坏文件")
+        sys.exit("无法读取源图，请确认上传的是 JPG/PNG 而不是 SVG 源文件")
+
     src_bbox, src_eyes = detect(src_img)
     if src_bbox is None:
-        sys.exit("源图中未检测到人脸，请换一张正脸清晰的照片")
+        # 兜底：Haar 检测不到卡通脸/插画脸时，用整图居中正方形作为源脸区域。
+        # 效果会打折（背景会一起被贴上去），但能跑通。
+        h, w = src_img.shape[:2]
+        side = min(w, h)
+        sx = (w - side) // 2
+        sy = (h - side) // 2
+        src_bbox = (sx, sy, side, side)
+        src_eyes = []
+        print("⚠️ 源图未检测到人脸，已回退到整图居中正方形作为源脸区域", flush=True)
 
     sx, sy, sw, sh = src_bbox
     src_face = src_img[sy:sy + sh, sx:sx + sw].copy()
@@ -112,6 +117,8 @@ def main():
     W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+
+    print(f"视频: {W}x{H} @ {fps:.1f}fps, 共 {total} 帧", flush=True)
 
     writer = cv2.VideoWriter(
         args.output, cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H)
@@ -126,10 +133,7 @@ def main():
 
         bbox, eyes = detect(frame)
         if bbox is not None:
-            # IOU 守卫：与上一帧轨迹差太多时视为跳变，跳过本帧避免闪脸
-            if last_bbox is not None and iou(bbox, last_bbox) < 0.2:
-                pass  # 可选：此处直接跳过本帧换脸
-            else:
+            if last_bbox is None or iou(bbox, last_bbox) >= 0.2:
                 x, y, w, h = bbox
                 roi = frame[y:y + h, x:x + w]
                 warped = warp_source(src_face, src_eyes_rel, bbox, eyes)
@@ -144,8 +148,8 @@ def main():
 
         writer.write(frame)
         idx += 1
-        if idx % 30 == 0:
-            print(f"进度 {idx}/{total} 帧")
+        if idx % 10 == 0:
+            print(f"进度 {idx}/{total} 帧", flush=True)
 
     cap.release()
     writer.release()
