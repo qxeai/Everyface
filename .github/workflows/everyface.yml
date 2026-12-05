@@ -1,0 +1,93 @@
+name: Everyface
+
+on:
+  issues:
+    types: [opened, edited]
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  swap:
+    # 只处理带 face-swap 标签、且正文里确实有附件的 Issue
+    if: |
+      contains(github.event.issue.labels.*.name, 'face-swap') &&
+      contains(github.event.issue.body, 'user-attachments')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 安装系统与 Python 依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1 libglib2.0-0 ffmpeg file
+          pip install --quiet \
+            opencv-python-headless==4.10.0.84 \
+            numpy==1.26.4
+
+      - name: 解析 Issue 附件
+        env:
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python scripts/process_issue.py
+
+      - name: 执行换脸
+        run: |
+          mkdir -p outputs
+          python scripts/video_swap_cv.py \
+            --source tmp/source.jpg \
+            --target tmp/target.mp4 \
+            --output outputs/result.mp4
+          ls -lh outputs/result.mp4
+
+      - name: 上传 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: everyface-issue-${{ github.event.issue.number }}
+          path: outputs/result.mp4
+          retention-days: 7
+
+      - name: 推送结果到 results 分支
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          if git ls-remote --exit-code --heads origin results > /dev/null 2>&1; then
+            git fetch origin results
+            git checkout results
+          else
+            git checkout --orphan results
+            git rm -rf . 2>/dev/null || true
+          fi
+
+          cp "$GITHUB_WORKSPACE/outputs/result.mp4" "issue-${ISSUE_NUMBER}.mp4"
+          git add "issue-${ISSUE_NUMBER}.mp4"
+          git commit -m "Everyface result for #${ISSUE_NUMBER}" || true
+          git push origin results
+
+      - name: 回评 Issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          RAW_URL="https://raw.githubusercontent.com/${REPO}/results/issue-${ISSUE_NUMBER}.mp4"
+          RUN_URL="https://github.com/${REPO}/actions/runs/${RUN_ID}"
+          gh issue comment "${ISSUE_NUMBER}" --body "$(cat <<EOF
+           **换脸完成**
+
+          下载结果：[issue-${ISSUE_NUMBER}.mp4](${RAW_URL})
+
+          也可以到 [本次 Actions 运行](${RUN_URL}) 的 Artifacts 里下载 \`everyface-issue-${ISSUE_NUMBER}\`（保留 7 天）。
+
+          > 传统 CV 对齐贴脸，不依赖 AI。侧脸、大表情、强光照差异时效果会下降。
+          EOF
+          )"
