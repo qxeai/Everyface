@@ -9,11 +9,36 @@ permissions:
   issues: write
 
 jobs:
+  diagnose:
+    # 始终运行，把事件信息打到日志，排查 skip 原因
+    runs-on: ubuntu-latest
+    steps:
+      - name: 打印事件信息
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_LABELS: ${{ toJson(github.event.issue.labels) }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          echo "===== Issue 编号 ====="
+          echo "#$ISSUE_NUMBER"
+          echo "===== Issue 标题 ====="
+          echo "$ISSUE_TITLE"
+          echo "===== Issue 标签 ====="
+          echo "$ISSUE_LABELS"
+          echo "===== Issue 正文（前 1200 字符）====="
+          printf '%s' "$ISSUE_BODY" | head -c 1200
+          echo
+          echo "===== 是否包含 user-attachments ====="
+          if printf '%s' "$ISSUE_BODY" | grep -q "user-attachments"; then
+            echo "YES"
+          else
+            echo "NO —— 这就是 swap job 被跳过的最可能原因"
+          fi
+
   swap:
-    # 只处理带 face-swap 标签、且正文里确实有附件的 Issue
-    if: |
-      contains(github.event.issue.labels.*.name, 'face-swap') &&
-      contains(github.event.issue.body, 'user-attachments')
+    if: contains(github.event.issue.body, 'user-attachments')
+    needs: diagnose
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
