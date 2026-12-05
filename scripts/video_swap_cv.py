@@ -23,39 +23,25 @@ def _clahe(gray):
     return cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
 
 
-def _detect_one(gray, cascade, min_size):
-    faces = cascade.detectMultiScale(
-        gray, scaleFactor=1.05, minNeighbors=3, minSize=min_size
-    )
-    if len(faces) == 0:
-        return None
-    return sorted(faces, key=lambda r: r[2] * r[3], reverse=True)[0]
-
-
-def detect(img, min_size=40):
-    """正面 → 侧面 → 翻转侧面，CLAHE 增强，返回最大 bbox 与眼睛。"""
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    gray = _clahe(gray)
-
-    rect = _detect_one(gray, FACE, (min_size, min_size))
-    if rect is None:
-        rect = _detect_one(gray, PROFILE, (min_size, min_size))
-    if rect is None:
-        flipped = cv2.flip(gray, 1)
-        r = _detect_one(flipped, PROFILE, (min_size, min_size))
-        if r is not None:
-            x, y, w, h = r
-            rect = (gray.shape[1] - x - w, y, w, h)
-
-    if rect is None:
-        return None, []
-
-    x, y, w, h = rect
-    eyes = []
-    roi = gray[y:y + h, x:x + w]
-    for (ex, ey, ew, eh) in EYE.detectMultiScale(roi, 1.1, 3)[:2]:
-        eyes.append((x + ex + ew // 2, y + ey + eh // 2))
-    return (x, y, w, h), eyes
+def detect_all(img, min_size=40):
+    """返回所有候选框 [(x, y, w, h, weight)]，正脸权重最高。"""
+    gray = _clahe(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
+    h_img, w_img = gray.shape[:2]
+    cands = []
+    for (x, y, w, h) in FACE.detectMultiScale(
+        gray, scaleFactor=1.05, minNeighbors=4, minSize=(min_size, min_size)
+    ):
+        cands.append((int(x), int(y), int(w), int(h), 1.0))
+    for (x, y, w, h) in PROFILE.detectMultiScale(
+        gray, scaleFactor=1.05, minNeighbors=4, minSize=(min_size, min_size)
+    ):
+        cands.append((int(x), int(y), int(w), int(h), 0.65))
+    flipped = cv2.flip(gray, 1)
+    for (x, y, w, h) in PROFILE.detectMultiScale(
+        flipped, scaleFactor=1.05, minNeighbors=4, minSize=(min_size, min_size)
+    ):
+        cands.append((w_img - x - w, int(y), int(w), int(h), 0.6))
+    return cands
 
 
 def iou(a, b):
@@ -67,6 +53,57 @@ def iou(a, b):
     return inter / (aw * ah + bw * bh - inter + 1e-6)
 
 
+def pick_target(cands, anchor):
+    """从候选框里选与 anchor 最匹配的一个。anchor 为 None 时选最大的正脸。"""
+    if not cands:
+        return None
+    if anchor is None:
+        return max(cands, key=lambda c: c[4] * c[2] * c[3])[:4]
+
+    ax, ay, aw, ah = anchor
+    acx, acy = ax + aw / 2, ay + ah / 2
+    adiag = math.hypot(aw, ah) + 1e-6
+    aarea = aw * ah
+
+    best, best_score = None, 0.0
+    for (x, y, w, h, weight) in cands:
+        area = w * h
+        # 硬约束：尺寸相对 anchor 突变 4 倍以上，几乎不可能是同一张脸
+        if area > aarea * 4 or area < aarea / 4:
+            continue
+
+        i = iou((x, y, w, h), anchor)
+        cx, cy = x + w / 2, y + h / 2
+        dist = math.hypot(cx - acx, cy - acy) / adiag
+
+        if i < 0.05:
+            # 完全不相交：只在中心非常近时接受
+            if dist > 1.2:
+                continue
+            score = weight * 0.5 - dist * 0.3
+        else:
+            size_ratio = min(area, aarea) / max(area, aarea)
+            score = i * 0.6 + size_ratio * 0.3 + weight * 0.1 - dist * 0.1
+
+        if score > best_score:
+            best_score = score
+            best = (x, y, w, h)
+
+    return best if best_score >= 0.15 else None
+
+
+def detect_eyes(gray, bbox):
+    x, y, w, h = bbox
+    x, y = max(0, x), max(0, y)
+    roi = gray[y:y + h, x:x + w]
+    if roi.size == 0:
+        return []
+    eyes = []
+    for (ex, ey, ew, eh) in EYE.detectMultiScale(roi, 1.1, 3)[:2]:
+        eyes.append((x + ex + ew // 2, y + ey + eh // 2))
+    return eyes
+
+
 def track_bbox(prev_gray, cur_gray, bbox):
     """LK 光流：跟踪上一帧 bbox 内的特征点，返回平移后的 bbox。"""
     x, y, w, h = [int(v) for v in bbox]
@@ -75,11 +112,11 @@ def track_bbox(prev_gray, cur_gray, bbox):
     if roi.size == 0:
         return None
     pts = cv2.goodFeaturesToTrack(
-        roi, maxCorners=40, qualityLevel=0.01, minDistance=5
+        roi, maxCorners=60, qualityLevel=0.005, minDistance=4
     )
     if pts is None or len(pts) < 4:
         return None
-    pts = pts + np.array([[x, y]], dtype=np.float32)  # (N,1,2)
+    pts = pts + np.array([[x, y]], dtype=np.float32)
     next_pts, status, _ = cv2.calcOpticalFlowPyrLK(
         prev_gray, cur_gray, pts, None,
         winSize=(21, 21), maxLevel=2,
@@ -160,18 +197,22 @@ def main():
 
     src_img = cv2.imread(args.source)
     if src_img is None:
-        sys.exit(f"无法读取源图: {args.source}")
+        sys.exit(f"❌ 无法读取源图: {args.source}")
 
     print(f"[Everyface] 源图尺寸 = {src_img.shape[1]}x{src_img.shape[0]}", flush=True)
-    src_bbox, src_eyes = detect(src_img)
+    src_cands = detect_all(src_img)
+    src_bbox = pick_target(src_cands, None)
+    src_gray = cv2.cvtColor(src_img, cv2.COLOR_BGR2GRAY)
+    src_eyes = detect_eyes(src_gray, src_bbox) if src_bbox else []
+
     if src_bbox is None:
         h, w = src_img.shape[:2]
         side = min(w, h)
         src_bbox = ((w - side) // 2, (h - side) // 2, side, side)
         src_eyes = []
-        print("源图未检测到人脸，回退到整图居中正方形", flush=True)
+        print("⚠️ 源图未检测到人脸，回退到整图居中正方形", flush=True)
     else:
-        print(f"源图人脸 bbox={src_bbox} 眼睛数={len(src_eyes)}", flush=True)
+        print(f"✅ 源图人脸 bbox={src_bbox} 眼睛数={len(src_eyes)}", flush=True)
 
     sx, sy, sw, sh = src_bbox
     src_face = src_img[sy:sy + sh, sx:sx + sw].copy()
@@ -179,12 +220,11 @@ def main():
 
     cap = cv2.VideoCapture(args.target)
     if not cap.isOpened():
-        sys.exit("无法打开目标视频")
+        sys.exit("❌ 无法打开目标视频")
     fps = cap.get(cv2.CAP_PROP_FPS) or 25
     W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
-
     print(f"[Everyface] 视频: {W}x{H} @ {fps:.1f}fps, 共 {total} 帧", flush=True)
 
     writer = cv2.VideoWriter(
@@ -193,10 +233,18 @@ def main():
 
     detect_hits = 0
     track_hits = 0
+    hold_hits = 0
     missed = 0
-    last_bbox = None
+    resets = 0
+
+    anchor = None
     prev_gray = None
+    miss_streak = 0
+    MAX_MISS = 20
     idx = 0
+
+    ALPHA_DET = 0.6
+    BETA_TRK = 0.75
 
     while True:
         ret, frame = cap.read()
@@ -204,34 +252,60 @@ def main():
             break
 
         cur_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        cands = detect_all(frame)
+        det = pick_target(cands, anchor)
 
-        bbox, eyes = detect(frame)
-        used = "none"
+        smooth_bbox = None
 
-        if bbox is not None:
+        if det is not None:
             detect_hits += 1
-            used = "detect"
-        elif last_bbox is not None and prev_gray is not None:
-            pred = track_bbox(prev_gray, cur_gray, last_bbox)
-            if pred is not None:
-                bbox = clip_bbox(pred, W, H)
-                eyes = []
-                track_hits += 1
-                used = "track"
+            miss_streak = 0
+            if anchor is None:
+                anchor = det
+                smooth_bbox = det
             else:
-                bbox = clip_bbox(last_bbox, W, H)
-                eyes = []
+                ax, ay, aw, ah = anchor
+                dx, dy, dw, dh = det
+                smooth_bbox = (
+                    int(ax + ALPHA_DET * (dx - ax)),
+                    int(ay + ALPHA_DET * (dy - ay)),
+                    int(aw + ALPHA_DET * (dw - aw)),
+                    int(ah + ALPHA_DET * (dh - ah)),
+                )
+                anchor = smooth_bbox
+        elif anchor is not None and prev_gray is not None:
+            pred = track_bbox(prev_gray, cur_gray, anchor)
+            if pred is not None:
                 track_hits += 1
-                used = "last"
+                px, py, pw, ph = clip_bbox(pred, W, H)
+                ax, ay, aw, ah = anchor
+                smooth_bbox = (
+                    int(ax + BETA_TRK * (px - ax)),
+                    int(ay + BETA_TRK * (py - ay)),
+                    int(aw + BETA_TRK * (pw - aw)),
+                    int(ah + BETA_TRK * (ph - ah)),
+                )
+                anchor = smooth_bbox
+            else:
+                hold_hits += 1
+                miss_streak += 1
+                smooth_bbox = clip_bbox(anchor, W, H)
         else:
             missed += 1
+            miss_streak += 1
 
-        if bbox is not None:
-            x, y, w, h = bbox
+        if miss_streak > MAX_MISS:
+            anchor = None
+            smooth_bbox = None
+            resets += 1
+
+        if smooth_bbox is not None:
+            x, y, w, h = smooth_bbox
             if w >= 20 and h >= 20:
                 roi = frame[y:y + h, x:x + w]
                 if roi.size > 0:
-                    warped = warp_source(src_face, src_eyes_rel, bbox, eyes)
+                    tgt_eyes = detect_eyes(cur_gray, smooth_bbox)
+                    warped = warp_source(src_face, src_eyes_rel, smooth_bbox, tgt_eyes)
                     warped = color_transfer(warped, roi)
                     mask = build_mask(w, h)
                     blended = (
@@ -239,14 +313,14 @@ def main():
                         + roi.astype(np.float32) * (1 - mask)
                     ).astype(np.uint8)
                     frame[y:y + h, x:x + w] = blended
-            last_bbox = bbox
 
         writer.write(frame)
         prev_gray = cur_gray
         idx += 1
         if idx % 10 == 0:
             print(
-                f"进度 {idx}/{total} 检测={detect_hits} 跟踪={track_hits} 未命中={missed}",
+                f"进度 {idx}/{total} 检测={detect_hits} 跟踪={track_hits} "
+                f"保持={hold_hits} 未命中={missed} 重置={resets}",
                 flush=True,
             )
 
@@ -254,11 +328,10 @@ def main():
     writer.release()
     print(f"[Everyface] 完成: {args.output}", flush=True)
     print(
-        f"[Everyface] 统计: 检测={detect_hits} 跟踪={track_hits} 未命中={missed} 总帧={idx}",
+        f"[Everyface] 统计: 检测={detect_hits} 跟踪={track_hits} "
+        f"保持={hold_hits} 未命中={missed} 重置={resets} 总帧={idx}",
         flush=True,
     )
-    if detect_hits + track_hits == 0:
-        print("全片没有任何一帧成功换脸", flush=True)
 
 
 if __name__ == "__main__":
