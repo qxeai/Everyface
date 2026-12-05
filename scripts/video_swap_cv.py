@@ -6,6 +6,8 @@ import sys
 import cv2
 import numpy as np
 
+VERSION = "v3-fallback-2025"
+
 FACE = cv2.CascadeClassifier(
     cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
 )
@@ -79,6 +81,8 @@ def warp_source(src_face, src_eyes_rel, tgt_bbox, tgt_eyes_abs):
 
 
 def main():
+    print(f"[Everyface] script version = {VERSION}", flush=True)
+
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", required=True)
     ap.add_argument("--target", required=True)
@@ -86,25 +90,33 @@ def main():
     args = ap.parse_args()
 
     if not os.path.exists(args.source):
-        sys.exit(f"源文件不存在: {args.source}")
+        sys.exit(f"❌ 源文件不存在: {args.source}")
     if not os.path.exists(args.target):
-        sys.exit(f"目标文件不存在: {args.target}")
+        sys.exit(f"❌ 目标文件不存在: {args.target}")
 
     src_img = cv2.imread(args.source)
     if src_img is None:
-        sys.exit("无法读取源图，请确认上传的是 JPG/PNG 而不是 SVG 源文件")
+        sys.exit(
+            f"❌ 无法读取源图: {args.source}\n"
+            "  如果上传的是 .svg 文件，cv2.imread 不支持，请先截图成 PNG 再上传。"
+        )
+
+    print(f"[Everyface] 源图尺寸 = {src_img.shape[1]}x{src_img.shape[0]}", flush=True)
 
     src_bbox, src_eyes = detect(src_img)
     if src_bbox is None:
-        # 兜底：Haar 检测不到卡通脸/插画脸时，用整图居中正方形作为源脸区域。
-        # 效果会打折（背景会一起被贴上去），但能跑通。
         h, w = src_img.shape[:2]
         side = min(w, h)
         sx = (w - side) // 2
         sy = (h - side) // 2
         src_bbox = (sx, sy, side, side)
         src_eyes = []
-        print("⚠️ 源图未检测到人脸，已回退到整图居中正方形作为源脸区域", flush=True)
+        print("⚠️ 源图未检测到人脸，已回退到整图居中正方形", flush=True)
+    else:
+        print(
+            f"✅ 源图检测到人脸 bbox={src_bbox}，眼睛数={len(src_eyes)}",
+            flush=True,
+        )
 
     sx, sy, sw, sh = src_bbox
     src_face = src_img[sy:sy + sh, sx:sx + sw].copy()
@@ -112,18 +124,19 @@ def main():
 
     cap = cv2.VideoCapture(args.target)
     if not cap.isOpened():
-        sys.exit("无法打开目标视频")
+        sys.exit("❌ 无法打开目标视频")
     fps = cap.get(cv2.CAP_PROP_FPS) or 25
     W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
 
-    print(f"视频: {W}x{H} @ {fps:.1f}fps, 共 {total} 帧", flush=True)
+    print(f"[Everyface] 视频: {W}x{H} @ {fps:.1f}fps, 共 {total} 帧", flush=True)
 
     writer = cv2.VideoWriter(
         args.output, cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H)
     )
 
+    hit_frames = 0
     last_bbox = None
     idx = 0
     while True:
@@ -133,6 +146,7 @@ def main():
 
         bbox, eyes = detect(frame)
         if bbox is not None:
+            hit_frames += 1
             if last_bbox is None or iou(bbox, last_bbox) >= 0.2:
                 x, y, w, h = bbox
                 roi = frame[y:y + h, x:x + w]
@@ -149,11 +163,14 @@ def main():
         writer.write(frame)
         idx += 1
         if idx % 10 == 0:
-            print(f"进度 {idx}/{total} 帧", flush=True)
+            print(f"进度 {idx}/{total} 帧，命中 {hit_frames} 帧", flush=True)
 
     cap.release()
     writer.release()
-    print(f"完成: {args.output}")
+    print(f"[Everyface] 完成: {args.output}", flush=True)
+    print(f"[Everyface] 目标视频检测命中 {hit_frames}/{idx} 帧", flush=True)
+    if hit_frames == 0:
+        print("⚠️ 目标视频全片未检测到人脸，输出的视频和原视频一样", flush=True)
 
 
 if __name__ == "__main__":
